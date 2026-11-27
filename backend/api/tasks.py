@@ -1,12 +1,17 @@
 import uuid
-from fastapi import APIRouter, Depends, HTTPException, BackgroundTasks
+from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select
 from pydantic import BaseModel, Field, field_validator
 from typing import List, Literal
-from backend.database import get_db, TaskRecord, DocumentRecord
-from backend.graph.workflow import run_workflow
+from backend.database import (
+    get_db,
+    TaskRecord,
+    DocumentRecord,
+    WorkflowExecutionRecord,
+)
 from backend.agents.state import AgentState
+from backend.execution_manager import PRIORITY_VALUES, execution_manager
 
 router = APIRouter(prefix="/tasks", tags=["Tasks"])
 
@@ -15,6 +20,7 @@ class TaskCreateRequest(BaseModel):
     user_instruction: str = Field(min_length=1)
     task_type: Literal["analysis", "comparison", "summary", "report"] = "analysis"
     document_ids: List[str] = Field(min_length=1)
+    priority: Literal["low", "normal", "high", "urgent"] = "normal"
 
     @field_validator("user_instruction")
     @classmethod
@@ -25,78 +31,9 @@ class TaskCreateRequest(BaseModel):
         return value
 
 
-async def execute_workflow_task(task_id: str, state: AgentState):
-    from backend.database import AsyncSessionLocal
-    from sqlalchemy import update as sql_update
-    from datetime import datetime
-
-    async with AsyncSessionLocal() as db:
-        try:
-            await db.execute(
-                sql_update(TaskRecord)
-                .where(TaskRecord.id == task_id)
-                .values(
-                    status="running",
-                    workflow_steps=["supervisor: running"],
-                    updated_at=datetime.utcnow(),
-                )
-            )
-            await db.commit()
-
-            async def save_progress(agent_state: AgentState):
-                steps = list(agent_state.get("workflow_steps", []))
-                next_agent = agent_state.get("next", "")
-                if next_agent and next_agent != "END":
-                    steps.append(f"{next_agent}: running")
-                await db.execute(
-                    sql_update(TaskRecord)
-                    .where(TaskRecord.id == task_id)
-                    .values(
-                        workflow_steps=steps,
-                        updated_at=datetime.utcnow(),
-                    )
-                )
-                await db.commit()
-
-            final_state = await run_workflow(state, progress_callback=save_progress)
-
-            result = {
-                "analysis": final_state.get("analysis_result", {}),
-                "comparison": final_state.get("comparison_result", {}),
-                "report": final_state.get("report_data", {}),
-                "pdf_path": final_state.get("pdf_path", ""),
-                "excel_path": final_state.get("excel_path", ""),
-                "documents": [
-                    {"doc_id": doc_id, "filename": filename}
-                    for doc_id, filename in final_state.get("document_names", {}).items()
-                ],
-            }
-
-            await db.execute(
-                sql_update(TaskRecord)
-                .where(TaskRecord.id == task_id)
-                .values(
-                    status="completed",
-                    workflow_steps=final_state.get("workflow_steps", []),
-                    result=result,
-                    updated_at=datetime.utcnow(),
-                )
-            )
-            await db.commit()
-
-        except Exception as e:
-            await db.execute(
-                sql_update(TaskRecord)
-                .where(TaskRecord.id == task_id)
-                .values(status="failed", error=str(e), updated_at=datetime.utcnow())
-            )
-            await db.commit()
-
-
 @router.post("/")
 async def create_task(
     req: TaskCreateRequest,
-    background_tasks: BackgroundTasks,
     db: AsyncSession = Depends(get_db),
 ):
     if req.task_type == "comparison" and len(set(req.document_ids)) < 2:
@@ -129,6 +66,7 @@ async def create_task(
 
     initial_state: AgentState = {
         "task_id": task_id,
+        "resume_from": "supervisor",
         "task_type": req.task_type,
         "user_instruction": req.user_instruction,
         "document_ids": req.document_ids,
@@ -149,9 +87,25 @@ async def create_task(
         "error": None,
     }
 
-    background_tasks.add_task(execute_workflow_task, task_id, initial_state)
+    execution = WorkflowExecutionRecord(
+        id=str(uuid.uuid4()),
+        task_id=task_id,
+        kind="report",
+        priority=PRIORITY_VALUES[req.priority],
+        status="queued",
+        input_data={"agent_state": initial_state},
+    )
+    db.add(execution)
+    await db.commit()
+    await execution_manager.enqueue(execution.id)
 
-    return {"task_id": task_id, "status": "pending", "message": "Workflow started"}
+    return {
+        "task_id": task_id,
+        "run_id": execution.id,
+        "status": "pending",
+        "priority": req.priority,
+        "message": "Workflow queued",
+    }
 
 
 @router.get("/")
@@ -177,6 +131,12 @@ async def get_task(task_id: str, db: AsyncSession = Depends(get_db)):
     task = result.scalar_one_or_none()
     if not task:
         raise HTTPException(status_code=404, detail="Task not found")
+    execution_result = await db.execute(
+        select(WorkflowExecutionRecord).where(
+            WorkflowExecutionRecord.task_id == task_id
+        )
+    )
+    execution = execution_result.scalar_one_or_none()
     return {
         "task_id": task.id,
         "task_type": task.task_type,
@@ -185,6 +145,27 @@ async def get_task(task_id: str, db: AsyncSession = Depends(get_db)):
         "workflow_steps": task.workflow_steps,
         "result": task.result,
         "error": task.error,
+        "run_id": execution.id if execution else None,
+        "priority": execution.priority if execution else None,
+        "progress": execution.progress if execution else [],
+        "attempts": execution.attempts if execution else 0,
         "created_at": str(task.created_at),
         "updated_at": str(task.updated_at),
     }
+
+
+@router.post("/{task_id}/retry")
+async def retry_task(task_id: str, db: AsyncSession = Depends(get_db)):
+    result = await db.execute(
+        select(WorkflowExecutionRecord).where(
+            WorkflowExecutionRecord.task_id == task_id
+        )
+    )
+    execution = result.scalar_one_or_none()
+    if not execution:
+        raise HTTPException(status_code=404, detail="Task execution not found")
+    try:
+        await execution_manager.retry(execution.id)
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    return {"task_id": task_id, "run_id": execution.id, "status": "queued"}

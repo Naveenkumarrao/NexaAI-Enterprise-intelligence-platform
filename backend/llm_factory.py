@@ -20,7 +20,7 @@ from typing import Optional
 from backend.config import settings
 
 
-def get_llm(temperature: float = 0.1):
+def get_llm(temperature: float = 0.1, timeout: float | None = None):
     """
     Return a LangChain chat model configured via .env settings.
 
@@ -41,13 +41,13 @@ def get_llm(temperature: float = 0.1):
     provider = settings.LLM_PROVIDER.lower().strip()
 
     if provider == "ollama":
-        return _build_ollama(temperature)
+        return _build_ollama(temperature, timeout)
     elif provider == "openai":
-        return _build_openai(temperature)
+        return _build_openai(temperature, timeout)
     elif provider == "anthropic":
-        return _build_anthropic(temperature)
+        return _build_anthropic(temperature, timeout)
     elif provider in {"google", "gemini"}:
-        return _build_google(temperature)
+        return _build_google(temperature, timeout)
     else:
         raise ValueError(
             f"[NexaAI] Unknown LLM_PROVIDER='{provider}'. "
@@ -59,7 +59,7 @@ def get_llm(temperature: float = 0.1):
 # Provider builders
 # ---------------------------------------------------------------------------
 
-def _build_ollama(temperature: float):
+def _build_ollama(temperature: float, timeout: float | None = None):
     try:
         from langchain_ollama import ChatOllama
     except ImportError as exc:
@@ -67,14 +67,16 @@ def _build_ollama(temperature: float):
             "langchain-ollama is not installed. Run: pip install langchain-ollama"
         ) from exc
 
+    kwargs = {"client_kwargs": {"timeout": timeout}} if timeout else {}
     return ChatOllama(
         model=settings.OLLAMA_MODEL,
         base_url=settings.OLLAMA_BASE_URL,
         temperature=temperature,
+        **kwargs,
     )
 
 
-def _build_openai(temperature: float):
+def _build_openai(temperature: float, timeout: float | None = None):
     if not settings.API_KEY:
         raise ValueError(
             "[NexaAI] API_KEY is not set in .env. "
@@ -92,13 +94,15 @@ def _build_openai(temperature: float):
         api_key=settings.API_KEY,
         temperature=temperature,
     )
+    if timeout:
+        kwargs["timeout"] = timeout
     if settings.GATEWAY:
         kwargs["base_url"] = settings.GATEWAY
 
     return ChatOpenAI(**kwargs)
 
 
-def _build_anthropic(temperature: float):
+def _build_anthropic(temperature: float, timeout: float | None = None):
     if not settings.API_KEY:
         raise ValueError(
             "[NexaAI] API_KEY is not set in .env. "
@@ -116,13 +120,15 @@ def _build_anthropic(temperature: float):
         api_key=settings.API_KEY,
         temperature=temperature,
     )
+    if timeout:
+        kwargs["timeout"] = timeout
     if settings.GATEWAY:
         kwargs["base_url"] = settings.GATEWAY
 
     return ChatAnthropic(**kwargs)
 
 
-def _build_google(temperature: float):
+def _build_google(temperature: float, timeout: float | None = None):
     if not settings.API_KEY:
         raise ValueError(
             "[NexaAI] API_KEY is not set in .env. "

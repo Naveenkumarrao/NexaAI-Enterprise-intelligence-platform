@@ -2,4 +2,6 @@
 __pycache__/
 *.py[cod]
 .env
+frontend/node_modules/
+frontend/dist/
 

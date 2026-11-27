@@ -3,6 +3,7 @@ from typing import TypedDict, List, Dict, Optional, Any
 
 class AgentState(TypedDict):
     task_id: str
+    resume_from: str
     task_type: str                      # analysis | comparison | summary | report
     user_instruction: str
     document_ids: List[str]             # doc IDs from DB

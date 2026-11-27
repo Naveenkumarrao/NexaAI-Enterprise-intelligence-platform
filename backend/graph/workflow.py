@@ -30,6 +30,10 @@ def route_after_comparison(state: AgentState) -> str:
     return state.get("next", "report_agent")
 
 
+def route_entry(state: AgentState) -> str:
+    return state.get("resume_from") or "supervisor"
+
+
 def build_workflow() -> StateGraph:
     graph = StateGraph(AgentState)
 
@@ -41,8 +45,17 @@ def build_workflow() -> StateGraph:
     graph.add_node("comparison_agent", comparison_agent)
     graph.add_node("report_agent", report_agent)
 
-    # Entry point
-    graph.set_entry_point("supervisor")
+    graph.set_conditional_entry_point(
+        route_entry,
+        {
+            "supervisor": "supervisor",
+            "ingestion_agent": "ingestion_agent",
+            "retrieval_agent": "retrieval_agent",
+            "analysis_agent": "analysis_agent",
+            "comparison_agent": "comparison_agent",
+            "report_agent": "report_agent",
+        },
+    )
 
     # Conditional edges
     graph.add_conditional_edges(
@@ -87,6 +100,7 @@ async def run_workflow(
     progress_callback: Callable[[AgentState], Awaitable[None]] | None = None,
 ) -> AgentState:
     """Run the workflow and publish each completed agent state when requested."""
+    initial_state.setdefault("resume_from", "supervisor")
     final_state: dict[str, Any] = initial_state
     async for state in workflow_app.astream(initial_state, stream_mode="values"):
         final_state = state

@@ -2,9 +2,11 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from contextlib import asynccontextmanager
 from backend.database import init_db
+from backend.execution_manager import execution_manager
 from backend.api.documents import router as documents_router
 from backend.api.tasks import router as tasks_router
 from backend.api.analysis import router as analysis_router
+from backend.api.intelligence import router as intelligence_router
 from backend.llm_factory import get_llm_info
 from backend.config import settings
 
@@ -12,7 +14,11 @@ from backend.config import settings
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     await init_db()
-    yield
+    await execution_manager.start()
+    try:
+        yield
+    finally:
+        await execution_manager.stop()
 
 
 app = FastAPI(
@@ -33,6 +39,7 @@ app.add_middleware(
 app.include_router(documents_router)
 app.include_router(tasks_router)
 app.include_router(analysis_router)
+app.include_router(intelligence_router)
 
 
 @app.get("/")
